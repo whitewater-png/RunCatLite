@@ -67,7 +67,8 @@ Opening the menu refreshes everything:
 - Storage: free / total (usage %)
 - Memory: used / installed (usage %, swap)
 - Battery: charge %, charging state, time remaining, cycle count
-- GPU: name, utilization, memory in use
+- GPU: name, utilization, and GPU memory **in use / allocated** (Apple Silicon uses unified
+  memory, so there is no separate VRAM; the figure is device-wide, not per-app)
 - Running speed: auto (CPU-linked) / slow 0.5× / normal 1× / fast 2×
 - Launch at login (SMAppService)
 - Quit
@@ -167,7 +168,8 @@ swift tools/graph_cost_probe.swift 2 10 --no-encode          # drawing cost
 - ストレージ：空き容量 / 全体（使用率）
 - メモリ：使用量 / 搭載量（使用率・スワップ）
 - バッテリー：残量%・充放電状態・残り時間・サイクル数
-- GPU：名前・使用率・使用メモリ
+- GPU：名前・使用率・メモリ（使用中 / 確保）
+  - 統合メモリなので VRAM はありません。値は GPU デバイス全体のもので、アプリ単体の使用量ではありません
 - 走る速さ：自動（CPU連動）／ゆっくり0.5x／ふつう1x／はやい2x
 - ログイン時に起動（SMAppService。承認待ちなら案内を表示）
 - 終了

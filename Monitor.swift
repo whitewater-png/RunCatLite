@@ -131,8 +131,13 @@ enum Monitor {
             return "GPU: 取得できません"
         }
         var parts = [stats.name, "使用率 \(stats.utilization)%"]
+        // 統合メモリなので VRAM は無い。「使用中」と「確保済み」を分けて出す
         if let used = stats.memoryBytes {
-            parts.append("メモリ \(bytes(used))")
+            if let allocated = stats.allocatedBytes, allocated > used {
+                parts.append("メモリ \(gpuGB(used)) / \(gpuGB(allocated))（使用中 / 確保）")
+            } else {
+                parts.append("メモリ \(gpuGB(used))（使用中）")
+            }
         }
         return "GPU: " + parts.joined(separator: "・")
     }
@@ -141,6 +146,7 @@ enum Monitor {
         var name: String
         var utilization: Int
         var memoryBytes: Int64?
+        var allocatedBytes: Int64?
     }
 
     /// IOAccelerator の PerformanceStatistics から読む（root 不要・読み取りのみ）
@@ -166,8 +172,10 @@ enum Monitor {
                 service, "model" as CFString, kCFAllocatorDefault, 0
             )?.takeRetainedValue() as? String) ?? "GPU"
             let memory = (statistics["In use system memory"] as? NSNumber)?.int64Value
+            let allocated = (statistics["Alloc system memory"] as? NSNumber)?.int64Value
             if best == nil || utilization > (best?.utilization ?? 0) {
-                best = GPUStats(name: name, utilization: utilization, memoryBytes: memory)
+                best = GPUStats(name: name, utilization: utilization,
+                                memoryBytes: memory, allocatedBytes: allocated)
             }
         }
         return best
@@ -181,6 +189,11 @@ enum Monitor {
         formatter.countStyle = .file
         formatter.includesUnit = true
         return formatter.string(fromByteCount: value)
+    }
+
+    /// GPU メモリは 1024 基準・小数1桁で十分（MB 単位の精度は要らない）
+    private static func gpuGB(_ value: Int64) -> String {
+        String(format: "%.1f GB", Double(value) / 1_073_741_824)
     }
 
     /// メモリは 1024 基準で表示する（macOS の「36 GB」表記と一致させる）
