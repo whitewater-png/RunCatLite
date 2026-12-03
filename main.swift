@@ -21,6 +21,16 @@ private enum SpeedMode: Int, CaseIterable {
     var title: String {
         switch self {
         case .auto: return "自動（CPU連動）"
+        case .slow: return "ゆっくり（0.5倍）"
+        case .normal: return "ふつう（1倍）"
+        case .fast: return "はやい（2倍）"
+        }
+    }
+
+    /// 現在の選択を示す短い名前（メニュー項目の見出し用）
+    var shortName: String {
+        switch self {
+        case .auto: return "自動"
         case .slow: return "ゆっくり"
         case .normal: return "ふつう"
         case .fast: return "はやい"
@@ -47,7 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var timer: Timer?
     private var lastTicks: CPUTicks?
-    private var lastMultiplier: Float?
+    private var speedItem: NSMenuItem?
+    private var currentMultiplier: Float = 1.0   // いま画面で再生している倍率（なめらかに目標へ寄せる）
+    private var targetMultiplier: Float = 1.0    // 目標の倍率
+    private var rampTimer: Timer?
+    private var smoothedCPU: Double?             // CPU 使用率をならした値（自動モードの入力）
+    private var lastCPURatio: Double?            // 直近に測った生の CPU 使用率（表示用）
+    /// 1倍のときのコマ送り速度（コマ/秒）。ゆっくり=5、ふつう=10、はやい=20 になる
+    private static let baseFPS: Double = 10.0
     private var currentTintIsDark: Bool?
     private var appearanceObservation: NSKeyValueObservation?
     private var storageItem: NSMenuItem?
@@ -90,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let anim = CAKeyframeAnimation(keyPath: "contents")
         anim.values = frames
-        anim.duration = Double(frames.count) / 2.0
+        anim.duration = Double(frames.count) / Self.baseFPS
         anim.calculationMode = .discrete
         anim.repeatCount = .infinity
         anim.isRemovedOnCompletion = false
@@ -176,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
 
         let speedItem = NSMenuItem(title: "走る速さ", action: nil, keyEquivalent: "")
+        self.speedItem = speedItem
         let speedMenu = NSMenu()
         for mode in SpeedMode.allCases {
             let item = NSMenuItem(title: mode.title, action: #selector(selectSpeed(_:)), keyEquivalent: "")
@@ -186,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         speedItem.submenu = speedMenu
         menu.addItem(speedItem)
+        updateSpeedLabels()
         menu.addItem(.separator())
 
         // 履歴グラフ（メニューを開いたときだけ描く）
@@ -237,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// システム設定側で状態が変わっていても、開くたびに実際の状態を読み直す
     func menuNeedsUpdate(_ menu: NSMenu) {
         sparklineView?.update(cpu: cpuHistory, memory: memoryHistory)
+        updateSpeedLabels()
         storageItem?.title = Monitor.storageLine()
         memoryItem?.title = Monitor.memoryLine()
         batteryItem?.title = Monitor.batteryLine()
@@ -270,9 +290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let mode = SpeedMode(rawValue: sender.tag) else { return }
         speedMode = mode
         sender.menu?.items.forEach { $0.state = ($0.tag == mode.rawValue) ? .on : .off }
-        lastTicks = nil   // 自動に戻したときに古い計測区間を使わない
-        lastMultiplier = nil
-        applySpeed(cpuRatio: nil)
+        smoothedCPU = nil   // 自動に戻したときに古い平均を引きずらない
+        applySpeed(cpuRatio: lastCPURatio)
     }
 
     /// クリックで内容をコピー（値をすぐ貼れるように）
@@ -348,6 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTint()
 
         let ratio = cpuUsageRatio()
+        if let ratio { lastCPURatio = ratio }
         if let ratio { appendHistory(&cpuHistory, ratio) }
         if let usage = Monitor.memoryUsage(), usage.total > 0 {
             appendHistory(&memoryHistory, min(max(Double(usage.used) / Double(usage.total), 0.0), 1.0))
@@ -364,24 +384,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 自動モードの倍率。CPU 率は普段 5〜10% 台なので、低負荷でも差が見えるよう
+    /// 曲線（べき乗）で持ち上げる。0% → 0.5倍、25% → 約1.4倍、50% → 2倍、100% → 3倍
+    static func autoMultiplier(forCPU ratio: Double) -> Float {
+        let r = min(max(ratio, 0.0), 1.0)
+        return Float(0.5 + 2.5 * pow(r, 0.7))
+    }
+
     private func applySpeed(cpuRatio: Double?) {
-        let multiplier: Float
+        let target: Float
         if let fixed = speedMode.fixedMultiplier {
-            multiplier = fixed
+            target = fixed
         } else if let ratio = cpuRatio {
-            multiplier = Float(0.25 + ratio * 3.0)
+            // 2秒ごとの測定の揺れをならす（指数移動平均）
+            let smoothed = smoothedCPU.map { $0 + (ratio - $0) * 0.6 } ?? ratio
+            smoothedCPU = smoothed
+            target = Self.autoMultiplier(forCPU: smoothed)
         } else {
+            updateSpeedLabels()
             return   // 取得できなかった回は速度を変えない（急に遅くしない）
         }
-        guard multiplier != lastMultiplier else { return }
-        lastMultiplier = multiplier
+        targetMultiplier = target
+        startRamp()
+        updateSpeedLabels()
+    }
 
+    /// 現在値を目標へなめらかに寄せる（0.1秒ごとに差の25%ずつ。約1.5秒で到達）。
+    /// 寄せている間だけタイマーを動かし、到達したら止める。
+    private func startRamp() {
+        guard rampTimer == nil, abs(targetMultiplier - currentMultiplier) > 0.005 else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let diff = self.targetMultiplier - self.currentMultiplier
+            if abs(diff) < 0.02 {
+                self.currentMultiplier = self.targetMultiplier
+                self.setLayerSpeed(self.currentMultiplier)
+                timer.invalidate()
+                self.rampTimer = nil
+                return
+            }
+            self.currentMultiplier += diff * 0.25
+            self.setLayerSpeed(self.currentMultiplier)
+        }
+        timer.tolerance = 0.03
+        RunLoop.main.add(timer, forMode: .common)
+        rampTimer = timer
+    }
+
+    /// 再生位置を保ったまま速さだけ変える（コマが飛ばないように基準時刻を取り直す）
+    private func setLayerSpeed(_ value: Float) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         maskLayer.timeOffset = maskLayer.convertTime(CACurrentMediaTime(), from: nil)
         maskLayer.beginTime = CACurrentMediaTime()
-        maskLayer.speed = multiplier
+        maskLayer.speed = value
         CATransaction.commit()
+    }
+
+    /// 「いま何倍で走っているか」をメニュー見出しとツールチップに出す
+    private func updateSpeedLabels() {
+        let multiplier = String(format: "%.1f", targetMultiplier)
+        let text: String
+        if speedMode == .auto {
+            if let ratio = lastCPURatio {
+                text = "走る速さ（自動：CPU \(Int((ratio * 100).rounded()))% → \(multiplier)倍）"
+            } else {
+                text = "走る速さ（自動：測定中…）"
+            }
+        } else {
+            text = "走る速さ（\(speedMode.shortName)）"
+        }
+        speedItem?.title = text
+        statusItem?.button?.toolTip = text.replacingOccurrences(of: "走る速さ", with: "RunCatLite")
     }
 }
 
