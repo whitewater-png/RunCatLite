@@ -1,0 +1,4 @@
+build/
+*.png
+!Assets/*.png
+.DS_Store
